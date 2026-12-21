@@ -1,0 +1,10 @@
+{
+  "id": "risorgi",
+  "name": "Risorgi",
+  "version": "1.0.0",
+  "minAppVersion": "1.5.0",
+  "description": "Sync your Markdown notes into Risorgi so every AI you use stays up to date with what you write.",
+  "author": "Risorgi",
+  "authorUrl": "https://www.risorgi.com",
+  "isDesktopOnly": false
+}
