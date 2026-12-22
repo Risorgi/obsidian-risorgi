@@ -17,6 +17,20 @@ export interface SyncedNoteRecord {
   id: string;
   hash: string;
   tags: string[];
+  remoteUpdated?: string;
+}
+
+export interface RemoteNoteSummary {
+  id: string;
+  title: string;
+  created: string;
+  updated: string;
+  tags: string[];
+  archived: boolean;
+}
+
+export interface RemoteNoteDetail extends RemoteNoteSummary {
+  text: string;
 }
 
 export class RisorgiApiError extends Error {
@@ -38,6 +52,29 @@ function asObject(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string");
+}
+
+function parseRemoteSummary(raw: unknown): RemoteNoteSummary | null {
+  const obj = asObject(raw);
+  if (!obj) return null;
+  const id = typeof obj.id === "string" ? obj.id : "";
+  if (!id) return null;
+  const title = typeof obj.title === "string" ? obj.title : "Untitled note";
+  const created = typeof obj.created === "string" ? obj.created : "";
+  const updated = typeof obj.updated === "string" && obj.updated ? obj.updated : created;
+  return {
+    id,
+    title,
+    created,
+    updated,
+    tags: asStringArray(obj.tags),
+    archived: obj.archived === true,
+  };
 }
 
 export class RisorgiClient {
@@ -139,6 +176,39 @@ export class RisorgiClient {
     return { itemCount: Array.isArray(items) ? items.length : 0 };
   }
 
+  async listNotes(options?: { updatedSince?: string; limit?: number }): Promise<RemoteNoteSummary[]> {
+    const args: Record<string, unknown> = {
+      library: "personal",
+      kind: "note",
+      sort: "updated",
+      limit: options?.limit ?? 200,
+    };
+    if (options?.updatedSince) {
+      args.updated_since = options.updatedSince;
+    }
+    const raw = await this.callTool("list_items", args);
+    if (!Array.isArray(raw)) return [];
+    const summaries: RemoteNoteSummary[] = [];
+    for (const entry of raw) {
+      const parsed = parseRemoteSummary(entry);
+      if (parsed && !parsed.archived) {
+        summaries.push(parsed);
+      }
+    }
+    return summaries;
+  }
+
+  async getNote(id: string): Promise<RemoteNoteDetail> {
+    const raw = await this.callTool("get_item", { id, max_characters: 100_000 });
+    const parsed = parseRemoteSummary(raw);
+    const obj = asObject(raw);
+    if (!parsed || !obj) {
+      throw new RisorgiApiError(500, "unexpected_response", "Risorgi did not return note details.");
+    }
+    const text = typeof obj.text === "string" ? obj.text : "";
+    return { ...parsed, text };
+  }
+
   async syncNote(params: {
     markdown: string;
     tags: string[];
@@ -176,7 +246,12 @@ export class RisorgiClient {
     if (!id) {
       throw new RisorgiApiError(500, "unexpected_response", "Risorgi did not return the created note ID.");
     }
-    return { id, hash, tags };
+    const remoteUpdated = typeof reply?.updated === "string"
+      ? reply.updated
+      : typeof reply?.created === "string"
+        ? reply.created
+        : undefined;
+    return { id, hash, tags, remoteUpdated };
   }
 
   private async updateNoteInPlace(
@@ -185,18 +260,22 @@ export class RisorgiClient {
     tags: string[],
     hash: string,
   ): Promise<SyncedNoteRecord> {
-    await this.callTool("update_item", { id: existing.id, content: markdown });
+    let reply = asObject(await this.callTool("update_item", { id: existing.id, content: markdown }));
 
     const existingLower = new Set((existing.tags || []).map((t) => t.toLowerCase()));
     const addedTags = tags.filter((t) => !existingLower.has(t.toLowerCase()));
     if (addedTags.length > 0) {
       try {
-        await this.callTool("add_tags", { id: existing.id, tags: addedTags });
+        const tagReply = asObject(await this.callTool("add_tags", { id: existing.id, tags: addedTags }));
+        if (tagReply) reply = tagReply;
       } catch {
         // Keep the note update intact if tag syncing fails.
       }
     }
-    return { id: existing.id, hash, tags };
+    const remoteUpdated = typeof reply?.updated === "string"
+      ? reply.updated
+      : existing.remoteUpdated;
+    return { id: existing.id, hash, tags, remoteUpdated };
   }
 
   async trashNote(entityId: string): Promise<void> {

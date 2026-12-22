@@ -67,14 +67,61 @@ test("markdown formatting strips frontmatter, preserves tags, and sets heading",
   assert.deepEqual(out2.tags, ["travel", "lisbon"]);
 });
 
-test("folder include and exclude filters behave predictably", () => {
+test("folder include, exclude, incoming Risorgi folder, and conflict copy rules behave predictably", () => {
   assert.equal(md.shouldSyncPath("Notes/hello.md", "", "templates"), true);
   assert.equal(md.shouldSyncPath("templates/daily.md", "", "templates"), false);
   assert.equal(md.shouldSyncPath("Projects/Risorgi/plan.md", "Projects, Research", "templates"), true);
   assert.equal(md.shouldSyncPath("Journal/day1.md", "Projects, Research", "templates"), false);
+  // In two-way mode, incoming Risorgi folder syncs even when Include folders is set to other folders.
+  assert.equal(md.shouldSyncPath("Risorgi/From ChatGPT.md", "Projects", "templates", "Risorgi"), true);
+  // Explicit excludes still take priority.
+  assert.equal(md.shouldSyncPath("Risorgi/From ChatGPT.md", "Projects", "Risorgi", "Risorgi"), false);
+  // Conflict copies must never sync back up as duplicate notes.
+  assert.equal(md.shouldSyncPath("Projects/Plan (Risorgi conflict 2026-12-22).md", "", ""), false);
+  assert.equal(md.sanitizeFilename("Q1: Launch / Plan? *Draft*"), "Q1 Launch Plan Draft");
 });
 
-test("MCP sync lifecycle: testConnection -> add_item -> update_item in place -> add_tags -> recreate on deleted -> trash_item", async () => {
+test("two-way remote formatting preserves Obsidian frontmatter and guarantees exact hash symmetry", async () => {
+  const existingLocal = [
+    "---",
+    "created: 2026-12-20",
+    "aliases:",
+    "  - Launch",
+    "tags:",
+    "  - old-tag",
+    "rating: 5",
+    "---",
+    "",
+    "# Launch plan",
+    "",
+    "Original text.",
+  ].join("\n");
+
+  const written = md.formatRemoteNoteForObsidian({
+    title: "Launch plan",
+    text: "# Launch plan\n\nUpdated from Claude with new timeline.",
+    tags: ["Product", "launch"],
+    existingLocalRaw: existingLocal,
+  });
+
+  assert.match(written, /created: 2026-12-20/);
+  assert.match(written, /aliases:\n  - Launch/);
+  assert.match(written, /rating: 5/);
+  assert.doesNotMatch(written, /old-tag/);
+  assert.match(written, /tags:\n  - Product\n  - launch/);
+  assert.match(written, /Updated from Claude with new timeline\./);
+
+  // Round-trip hash symmetry: pushing back what we just pulled produces the EXACT same hash.
+  const remoteHash = await md.hashNotePayload(
+    md.canonicalNoteMarkdown("Launch plan", "# Launch plan\n\nUpdated from Claude with new timeline."),
+    ["launch", "PRODUCT"],
+  );
+  const localAfterWrite = md.formatNoteForRisorgi("Different filename (2)", written);
+  const localHash = await md.hashNotePayload(localAfterWrite.markdown, localAfterWrite.tags);
+  assert.equal(localHash, remoteHash);
+});
+
+test("MCP sync lifecycle: testConnection -> add_item -> update_item -> listNotes -> getNote -> recreate -> trash_item", async () => {
   const calls = [];
   let nextId = 1;
   let forceMissingOnce = false;
@@ -87,21 +134,63 @@ test("MCP sync lifecycle: testConnection -> add_item -> update_item in place -> 
     calls.push({ name, args });
 
     if (name === "list_items") {
-      return mcpOk(body.id, [{ id: "existing-1", kind: "note", title: "Hello" }]);
+      return mcpOk(body.id, [
+        {
+          id: "remote-1",
+          kind: "note",
+          title: "Saved in ChatGPT",
+          created: "2026-12-21T10:00:00+00:00",
+          updated: "2026-12-22T09:00:00+00:00",
+          tags: ["ai"],
+          archived: false,
+        },
+        {
+          id: "remote-archived",
+          kind: "note",
+          title: "Old archived",
+          created: "2026-12-01T10:00:00+00:00",
+          updated: "2026-12-02T10:00:00+00:00",
+          tags: [],
+          archived: true,
+        },
+      ]);
+    }
+    if (name === "get_item") {
+      return mcpOk(body.id, {
+        id: args.id,
+        kind: "note",
+        title: "Saved in ChatGPT",
+        created: "2026-12-21T10:00:00+00:00",
+        updated: "2026-12-22T09:00:00+00:00",
+        tags: ["ai"],
+        archived: false,
+        text: "# Saved in ChatGPT\n\nRemember to pack adapters.",
+      });
     }
     if (name === "add_item") {
       const id = `00000000-0000-4000-8000-00000000000${nextId++}`;
-      return mcpOk(body.id, { id, kind: "note", title: "Draft" });
+      return mcpOk(body.id, {
+        id,
+        kind: "note",
+        title: "Draft",
+        created: "2026-12-22T09:01:00+00:00",
+        updated: "2026-12-22T09:01:00+00:00",
+      });
     }
     if (name === "update_item") {
       if (forceMissingOnce) {
         forceMissingOnce = false;
         return mcpErr(body.id, "No item with that id.");
       }
-      return mcpOk(body.id, { id: args.id, kind: "note", title: "Updated" });
+      return mcpOk(body.id, {
+        id: args.id,
+        kind: "note",
+        title: "Updated",
+        updated: "2026-12-22T09:02:00+00:00",
+      });
     }
     if (name === "add_tags") {
-      return mcpOk(body.id, { id: args.id, tags: args.tags });
+      return mcpOk(body.id, { id: args.id, tags: args.tags, updated: "2026-12-22T09:02:05+00:00" });
     }
     if (name === "trash_item") {
       return mcpOk(body.id, { trashed: args.id });
@@ -113,9 +202,23 @@ test("MCP sync lifecycle: testConnection -> add_item -> update_item in place -> 
 
   // 0. Test connection
   const conn = await client.testConnection();
-  assert.equal(conn.itemCount, 1);
+  assert.equal(conn.itemCount, 2);
 
-  // 1. First sync creates note via add_item
+  // 1. Two-way listNotes filters archived items and passes sort/updated_since
+  const listed = await client.listNotes({ updatedSince: "2026-12-21T12:00:00Z", limit: 200 });
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].id, "remote-1");
+  assert.equal(listed[0].updated, "2026-12-22T09:00:00+00:00");
+  const listCall = calls.find((c) => c.name === "list_items" && c.args.updated_since);
+  assert.equal(listCall.args.sort, "updated");
+  assert.equal(listCall.args.kind, "note");
+
+  // 2. getNote returns full Markdown body
+  const detail = await client.getNote("remote-1");
+  assert.equal(detail.text, "# Saved in ChatGPT\n\nRemember to pack adapters.");
+  assert.deepEqual(detail.tags, ["ai"]);
+
+  // 3. First push creates note and stores remoteUpdated
   const first = await client.syncNote({
     markdown: "# Draft\n\nVersion 1",
     tags: ["ideas"],
@@ -123,8 +226,9 @@ test("MCP sync lifecycle: testConnection -> add_item -> update_item in place -> 
   });
   assert.equal(first.action, "created");
   assert.equal(first.record.id, "00000000-0000-4000-8000-000000000001");
+  assert.equal(first.record.remoteUpdated, "2026-12-22T09:01:00+00:00");
 
-  // 2. Edit updates SAME note in-place via update_item and sends only newly added tag via add_tags
+  // 4. Edit updates SAME note in-place and advances remoteUpdated
   const second = await client.syncNote({
     markdown: "# Draft\n\nVersion 2",
     tags: ["ideas", "shipped"],
@@ -133,12 +237,13 @@ test("MCP sync lifecycle: testConnection -> add_item -> update_item in place -> 
   });
   assert.equal(second.action, "updated");
   assert.equal(second.record.id, first.record.id);
+  assert.equal(second.record.remoteUpdated, "2026-12-22T09:02:05+00:00");
   const updateCall = calls.find((c) => c.name === "update_item");
   assert.equal(updateCall.args.content, "# Draft\n\nVersion 2");
   const tagCall = calls.find((c) => c.name === "add_tags");
   assert.deepEqual(tagCall.args.tags, ["shipped"]);
 
-  // 3. Deleted remotely in Risorgi -> update_item returns "No item with that id." -> recreates cleanly
+  // 5. Deleted remotely in Risorgi -> update_item returns "No item with that id." -> recreates cleanly
   forceMissingOnce = true;
   const third = await client.syncNote({
     markdown: "# Draft\n\nVersion 3",
@@ -149,7 +254,7 @@ test("MCP sync lifecycle: testConnection -> add_item -> update_item in place -> 
   assert.equal(third.action, "created");
   assert.equal(third.record.id, "00000000-0000-4000-8000-000000000002");
 
-  // 4. Optional delete calls trash_item
+  // 6. Optional delete calls trash_item
   await client.trashNote(third.record.id);
   const trashCall = calls.find((c) => c.name === "trash_item");
   assert.equal(trashCall.args.id, third.record.id);
