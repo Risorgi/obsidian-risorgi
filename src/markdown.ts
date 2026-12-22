@@ -11,54 +11,15 @@ export function splitFolderList(raw: string): string[] {
     .filter(Boolean);
 }
 
-export function normalizeFolderPath(raw: string, fallback = "Risorgi"): string {
-  const clean = String(raw || "")
-    .trim()
-    .replace(/\\/g, "/")
-    .replace(/^\/+|\/+$/g, "")
-    .replace(/\/{2,}/g, "/");
-  return clean || fallback;
-}
-
-export function isPathInsideFolder(path: string, folder: string): boolean {
-  const cleanPath = path.replace(/^\/+/, "");
-  const cleanFolder = normalizeFolderPath(folder, "");
-  if (!cleanFolder) return false;
-  return cleanPath === cleanFolder || cleanPath.startsWith(`${cleanFolder}/`);
-}
-
-export function isConflictFilePath(path: string): boolean {
-  return / \(Risorgi conflict[^)]*\)\.md$/i.test(path);
-}
-
-export function shouldSyncPath(
-  path: string,
-  includeRaw: string,
-  excludeRaw: string,
-  alwaysIncludeFolder?: string,
-): boolean {
-  if (isConflictFilePath(path)) return false;
+export function shouldSyncPath(path: string, includeRaw: string, excludeRaw: string): boolean {
   const clean = path.replace(/^\/+/, "");
   const excludes = splitFolderList(excludeRaw);
   for (const ex of excludes) {
     if (clean === ex || clean.startsWith(`${ex}/`)) return false;
   }
-  if (alwaysIncludeFolder && isPathInsideFolder(clean, alwaysIncludeFolder)) {
-    return true;
-  }
   const includes = splitFolderList(includeRaw);
   if (includes.length === 0) return true;
   return includes.some((inc) => clean === inc || clean.startsWith(`${inc}/`));
-}
-
-export function sanitizeFilename(title: string): string {
-  const cleaned = String(title || "")
-    .replace(/[\\/:*?"<>|#^[\]]/g, " ")
-    .replace(/\s+/g, " ")
-    .replace(/^[.\s]+|[.\s]+$/g, "")
-    .slice(0, 100)
-    .trim();
-  return cleaned || "Untitled note";
 }
 
 function cleanTag(raw: string): string {
@@ -118,33 +79,6 @@ export function stripFrontmatter(markdown: string): string {
   return markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").trim();
 }
 
-export function extractNonTagFrontmatterLines(markdown: string): string[] {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(markdown);
-  if (!match) return [];
-  const lines = match[1].split(/\r?\n/);
-  const kept: string[] = [];
-  let skippingTagItems = false;
-
-  for (const line of lines) {
-    if (skippingTagItems) {
-      if (/^[ \t]+-[ \t]+/.test(line) || line.trim() === "") {
-        continue;
-      }
-      skippingTagItems = false;
-    }
-    if (/^tags\s*:/.test(line)) {
-      if (/^tags\s*:\s*$/.test(line)) {
-        skippingTagItems = true;
-      }
-      continue;
-    }
-    kept.push(line);
-  }
-
-  while (kept.length > 0 && kept[kept.length - 1].trim() === "") kept.pop();
-  return kept;
-}
-
 export function canonicalNoteMarkdown(title: string, rawBody: string): string {
   const body = stripFrontmatter(rawBody);
   const cleanTitle = title.trim() || "Untitled note";
@@ -169,37 +103,4 @@ export async function hashNotePayload(markdown: string, tags: string[]): Promise
     .sort()
     .join(",");
   return await sha256Hex(`${markdown.trim()}\n::${normalizedTags}`);
-}
-
-function formatYamlTagValue(tag: string): string {
-  if (/[:#[\]{},&*?|>!'"%@`]|^\s|\s$/.test(tag)) {
-    return JSON.stringify(tag);
-  }
-  return tag;
-}
-
-export function formatRemoteNoteForObsidian(params: {
-  title: string;
-  text: string;
-  tags: string[];
-  existingLocalRaw?: string;
-}): string {
-  const existingLines = params.existingLocalRaw
-    ? extractNonTagFrontmatterLines(params.existingLocalRaw)
-    : [];
-  const cleanTags = dedupeTags(params.tags);
-  const fmLines = [...existingLines];
-
-  if (cleanTags.length > 0) {
-    fmLines.push("tags:");
-    for (const tag of cleanTags) {
-      fmLines.push(`  - ${formatYamlTagValue(tag)}`);
-    }
-  }
-
-  const body = canonicalNoteMarkdown(params.title, params.text);
-  if (fmLines.length > 0) {
-    return `---\n${fmLines.join("\n")}\n---\n\n${body}\n`;
-  }
-  return `${body}\n`;
 }
